@@ -2,16 +2,19 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    time::Duration,
 };
 
 pub struct TestHelper {
     process: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    messages: Receiver<Value>,
     next_id: u64,
 }
 
 impl TestHelper {
+    #[allow(clippy::new_without_default)] // Test-only helper; callers use new().
     pub fn new() -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_json-language-server"))
             .stdin(Stdio::piped())
@@ -22,10 +25,19 @@ impl TestHelper {
 
         let stdin = process.stdin.take().unwrap();
         let stdout = BufReader::new(process.stdout.take().unwrap());
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdout = stdout;
+            while let Some(message) = read_message(&mut stdout) {
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
         TestHelper {
             process,
             stdin,
-            stdout,
+            messages,
             next_id: 1,
         }
     }
@@ -64,33 +76,9 @@ impl TestHelper {
     }
 
     pub fn receive(&mut self) -> Value {
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            assert_ne!(
-                self.stdout.read_line(&mut line).unwrap(),
-                0,
-                "Server closed stdout"
-            );
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((name, value)) = line.trim_end().split_once(':') {
-                if name.eq_ignore_ascii_case("Content-Length") {
-                    length = Some(
-                        value
-                            .trim()
-                            .parse::<usize>()
-                            .expect("Invalid Content-Length"),
-                    );
-                }
-            }
-        }
-        let mut body = vec![0; length.expect("Missing Content-Length")];
-        self.stdout
-            .read_exact(&mut body)
-            .expect("Incomplete LSP message");
-        serde_json::from_slice(&body).expect("Invalid JSON in LSP message")
+        self.messages
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Server did not send an LSP message within 5 seconds")
     }
 
     /// Ignore notifications until the response with the given id arrives.
@@ -102,6 +90,32 @@ impl TestHelper {
             }
         }
     }
+}
+
+fn read_message(stdout: &mut BufReader<ChildStdout>) -> Option<Value> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.trim_end().split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .expect("Invalid Content-Length"),
+            );
+        }
+    }
+    let mut body = vec![0; length.expect("Missing Content-Length")];
+    stdout.read_exact(&mut body).ok()?;
+    Some(serde_json::from_slice(&body).expect("Invalid JSON in LSP message"))
 }
 
 impl Drop for TestHelper {
