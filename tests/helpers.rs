@@ -42,6 +42,8 @@ impl TestHelper {
         }
     }
 
+    // Each integration test compiles this helper separately; some do not initialize the server.
+    #[allow(dead_code)]
     pub fn initialize(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
