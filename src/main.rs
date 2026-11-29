@@ -87,7 +87,7 @@ impl LanguageServer for Backend {
                 Some(TextDocumentSyncKind::Incremental),
                 None,
                 None,
-                None,
+                Some(Save::Bool(true)),
             )));
         Ok(result)
     }
@@ -141,6 +141,23 @@ impl LanguageServer for Backend {
         };
         self.client
             .publish_diagnostics(uri, diagnostics, Some(params.text_document.version))
+            .await;
+    }
+
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let uri = params.text_document.uri;
+        let diagnostics = {
+            let mut documents = self.documents.lock().unwrap();
+            let Some(text) = documents.get_mut(&uri) else {
+                return;
+            };
+            if let Some(saved_text) = params.text {
+                *text = saved_text;
+            }
+            syntax_diagnostics(text)
+        };
+        self.client
+            .publish_diagnostics(uri, diagnostics, None)
             .await;
     }
 }
